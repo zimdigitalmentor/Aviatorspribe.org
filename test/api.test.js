@@ -160,7 +160,7 @@ async function suite() {
 
     // admin reset unlocks it
     const admin = await subscriber('admin');
-    assert.equal((await b.req('POST', '/admin/users/bob@example.com/reset-device')).status, 403, 'non-admin refused');
+    assert.equal((await c.req('POST', '/admin/users/bob@example.com/reset-device')).status, 403, 'non-admin refused');
     const reset = await admin.req('POST', '/admin/users/bob@example.com/reset-device');
     assert.equal(reset.status, 200);
     assert.equal(reset.body.devicesRevoked, 1);
