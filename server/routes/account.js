@@ -15,7 +15,7 @@ const limiter = (limit) => rateLimit({
 });
 const authLimit = limiter(config.authRateLimit);        // Google sign-in and phone moves
 const proofLimit = limiter(config.authRateLimit * 3);   // challenges and silent resume on launch
-const TRANSFER_COOLDOWN_DAYS = 30;
+const TRANSFER_LIMIT_PER_24_HOURS = 2;
 
 const cleanLabel = (l) => String(l || 'Unknown device').slice(0, 60);
 
@@ -69,15 +69,17 @@ router.post('/auth/google', authLimit, async (req, res) => {
 
   const userId = await tx(async (c) => {
     const uid = await upsertUser(c, g);
-    const { rows: [dev] } = await c.query('SELECT user_id, revoked_at FROM devices WHERE id = $1 FOR UPDATE', [deviceId]);
-    if (dev?.revoked_at) throw new HttpError(403, 'device_revoked', 'This device key was retired');
-    if (dev && dev.user_id !== uid) throw new HttpError(403, 'device_taken', 'This phone is registered to another account');
-    if (dev) {
-      await c.query('UPDATE devices SET last_seen_at = now(), label = $2 WHERE id = $1', [deviceId, cleanLabel(req.body.label)]);
+    const { rows: [existing] } = await c.query(
+      'SELECT id FROM devices WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE', [deviceId, uid]);
+    if (existing) {
+      await c.query(
+        'UPDATE devices SET last_seen_at = now(), label = $3 WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL',
+        [deviceId, uid, cleanLabel(req.body.label)]);
       return uid;
     }
-    const { rowCount: hasDevice } = await c.query('SELECT 1 FROM devices WHERE user_id = $1 AND revoked_at IS NULL', [uid]);
-    if (hasDevice) throw new HttpError(403, 'device_mismatch', 'This account is registered to another phone');
+    const { rowCount: hasOtherDevice } = await c.query(
+      'SELECT 1 FROM devices WHERE user_id = $1 AND revoked_at IS NULL', [uid]);
+    if (hasOtherDevice) throw new HttpError(403, 'device_mismatch', 'This account is active on another phone or browser');
     await c.query('INSERT INTO devices (id, user_id, public_key_jwk, label) VALUES ($1, $2, $3, $4)',
       [deviceId, uid, jwk, cleanLabel(req.body.label)]);
     return uid;
@@ -106,26 +108,28 @@ router.post('/auth/logout', (_req, res) => {
   res.json({ ok: true });
 });
 
-/** Move the account to this phone. Allowed once per 30 days; the old phone is signed out at once. */
+/** Move the account to this device. The old device is revoked immediately. */
 router.post('/devices/transfer', authLimit, async (req, res) => {
   const g = await verifyGoogle(req.body.idToken);
   const { deviceId, jwk } = await verifyChallenge(req.body);
 
   const userId = await tx(async (c) => {
     const uid = await upsertUser(c, g);
-    const { rows: [dev] } = await c.query('SELECT user_id, revoked_at FROM devices WHERE id = $1 FOR UPDATE', [deviceId]);
-    if (dev?.revoked_at) throw new HttpError(403, 'device_revoked', 'This device key was retired');
-    if (dev && dev.user_id !== uid) {
-      throw new HttpError(403, 'device_taken', 'This phone is registered to another account. Contact support to move it.',
-        { support: config.supportContact });
+    const { rows: [existing] } = await c.query(
+      'SELECT id FROM devices WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR UPDATE', [deviceId, uid]);
+    if (existing) {
+      await c.query(
+        'UPDATE devices SET last_seen_at = now(), label = $3 WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL',
+        [deviceId, uid, cleanLabel(req.body.label)]);
+      return uid;
     }
-    if (dev) return uid;                                   // already this account's phone
 
-    const { rows: [recent] } = await c.query(
-      `SELECT created_at FROM device_transfers WHERE user_id = $1 AND created_at > now() - make_interval(days => $2)
-       ORDER BY created_at DESC LIMIT 1`, [uid, TRANSFER_COOLDOWN_DAYS]);
-    if (recent) {
-      throw new HttpError(403, 'transfer_too_soon', 'You moved this account recently. Contact support to move it again.',
+    const { rowCount: recentCount } = await c.query(
+      `SELECT 1 FROM device_transfers
+       WHERE user_id = $1 AND created_at > now() - interval '24 hours'
+       LIMIT $2`, [uid, TRANSFER_LIMIT_PER_24_HOURS]);
+    if (recentCount >= TRANSFER_LIMIT_PER_24_HOURS) {
+      throw new HttpError(403, 'transfer_too_soon', 'You switched devices too many times in the last 24 hours. Try again later or contact support.',
         { support: config.supportContact });
     }
     const { rows: [old] } = await c.query(

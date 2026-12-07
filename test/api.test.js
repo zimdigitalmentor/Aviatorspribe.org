@@ -64,11 +64,11 @@ async function suite() {
   after(async () => { server?.close(); await pool.end(); });
 
   /* ----- a "phone": its own key pair and cookie jar ----- */
-  async function phone() {
-    const kp = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  async function phone(deviceKey = null) {
+    const kp = deviceKey || await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
     const { kty, crv, x, y } = await crypto.webcrypto.subtle.exportKey('jwk', kp.publicKey);
     const sign = async (t) => Buffer.from(await crypto.webcrypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, Buffer.from(t))).toString('base64url');
-    const p = { cookie: '', jwk: { kty, crv, x, y }, sign };
+    const p = { cookie: '', jwk: { kty, crv, x, y }, sign, deviceKey: kp };
     p.req = async (method, path, body, { proof = true, as = p } = {}) => {
       const ts = Date.now();
       const headers = { cookie: p.cookie };
@@ -116,6 +116,7 @@ async function suite() {
 
   test('one-device rule, cookie copying, transfer and admin reset', async () => {
     const a = await subscriber('bob');
+    const carolOnA = await phone(a.deviceKey);
     const b = await phone();
 
     const mismatch = await b.signIn('bob');
@@ -123,9 +124,13 @@ async function suite() {
     assert.equal(mismatch.body.error, 'device_mismatch');
     assert.equal(mismatch.setCookie, false, 'no session on refusal');
 
-    const taken = await a.signIn('carol');
-    assert.equal(taken.status, 403);
-    assert.equal(taken.body.error, 'device_taken');
+    // A second Google account can use the same device key; both account bindings remain distinct.
+    assert.equal((await carolOnA.signIn('carol')).status, 200);
+    assert.equal((await a.req('GET', '/me')).status, 200);
+    assert.equal((await carolOnA.req('GET', '/me')).status, 200);
+    const stillBound = await b.signIn('bob');
+    assert.equal(stillBound.status, 403);
+    assert.equal(stillBound.body.error, 'device_mismatch');
 
     // copied cookie: right cookie, wrong key / no key
     b.cookie = a.cookie;
@@ -143,12 +148,15 @@ async function suite() {
     assert.equal(old.status, 401);
     assert.equal(old.body.error, 'device_revoked');
     assert.equal((await a.req('POST', '/auth/resume', await a.proofBody())).status, 401);
+    assert.equal((await carolOnA.req('GET', '/me')).status, 200, 'moving Bob does not revoke Carol on the same device');
 
-    // second move within 30 days is refused
+    // A second move within 24 hours is allowed, but a third is refused.
     const c = await phone();
-    const again = await c.transfer('bob');
-    assert.equal(again.status, 403);
-    assert.equal(again.body.error, 'transfer_too_soon');
+    assert.equal((await c.transfer('bob')).status, 200);
+    const d = await phone();
+    const tooMany = await d.transfer('bob');
+    assert.equal(tooMany.status, 403);
+    assert.equal(tooMany.body.error, 'transfer_too_soon');
 
     // admin reset unlocks it
     const admin = await subscriber('admin');
@@ -156,7 +164,7 @@ async function suite() {
     const reset = await admin.req('POST', '/admin/users/bob@example.com/reset-device');
     assert.equal(reset.status, 200);
     assert.equal(reset.body.devicesRevoked, 1);
-    assert.equal((await c.signIn('bob')).status, 200);
+    assert.equal((await d.signIn('bob')).status, 200);
   });
 
   test('challenges are single-use', async () => {

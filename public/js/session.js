@@ -154,8 +154,37 @@ function showRefusal() {
   $('refusalMsg').textContent = '';
 }
 
+$('transferDevice').addEventListener('click', async () => {
+  if (!lastIdToken) return showSignIn('Please sign in with Google again to move your account.');
+  const msg = $('refusalMsg');
+  const btn = $('transferDevice');
+  btn.disabled = true;
+  msg.textContent = 'Moving account to this device…';
+  try {
+    finish(await api('/devices/transfer', {
+      method: 'POST', body: await deviceBody(lastIdToken), retry: false,
+    }));
+  } catch (err) {
+    if (err.code === 'device_revoked') {
+      await resetDeviceKey();
+      try {
+        finish(await api('/devices/transfer', {
+          method: 'POST', body: await deviceBody(lastIdToken), retry: false,
+        }));
+        return;
+      } catch (e2) {
+        msg.textContent = e2 instanceof ApiError ? e2.message : 'Could not move account. Try again.';
+      }
+    } else {
+      msg.textContent = err instanceof ApiError ? err.message : 'Could not reach the server. Try again.';
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $('otherAccount').addEventListener('click', () => {
-  google.accounts.id.disableAutoSelect();
+  try { google.accounts.id.disableAutoSelect(); } catch { /* Google sign-in may not be loaded */ }
   lastIdToken = null;
   showSignIn();
 });

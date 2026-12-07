@@ -129,8 +129,9 @@ export async function requireSession(req, _res, next) {
   const s = readToken(req.cookies?.[COOKIE]);
   if (!s || s.exp < Date.now()) return next(new HttpError(401, 'session_expired', 'Please sign in'));
 
-  const { rows: [d] } = await query('SELECT user_id, public_key_jwk, revoked_at FROM devices WHERE id = $1', [s.did]);
-  if (!d || d.user_id !== s.uid || d.revoked_at) {
+  const { rows: [d] } = await query(
+    'SELECT public_key_jwk FROM devices WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL', [s.did, s.uid]);
+  if (!d) {
     return next(new HttpError(401, 'device_revoked', 'This account was moved to another phone'));
   }
 
